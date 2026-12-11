@@ -140,3 +140,27 @@ def test_preserves_producer_exception_after_first_frame():
     assert next(reader) == 1
     with pytest.raises(ValueError, match="decoder failed"):
         next(reader)
+
+
+
+def test_window_trace_measures_phase_cancellation_without_changing_samples():
+    def render(observer):
+        calls = 0
+        frames = []
+        def decode(tokens, cached, final, origin):
+            nonlocal calls
+            calls += 1
+            x = np.arange(origin * 960, (origin + len(tokens)) * 960)
+            wave = (np.sin(x * 2 * np.pi * 440 / 24000) * (-1)**calls).astype("float32")
+            return wave, wave.view(Source)
+        decoder = stream.WindowedPcm(16, 960, decode, frames.append, rate=1.0, window_observer=observer)
+        for token in range(60):
+            decoder.push(token)
+        decoder.finish()
+        return np.concatenate(frames)
+    events = []
+    np.testing.assert_array_equal(render(None), render(lambda **row: events.append(row)))
+    assert events[0]["overlapSamples"] == 0
+    assert all(row["lossDb"] > 3 for row in events[1:])
+    assert events[-1]["final"]
+    assert all(a["startSample"] + a["samples"] == b["startSample"] for a, b in zip(events, events[1:]))

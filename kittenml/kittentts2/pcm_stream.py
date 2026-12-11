@@ -95,7 +95,7 @@ class WindowedPcm:
     right = 6
     blend_tokens = 2
 
-    def __init__(self, block_tokens, hop, decode, send, rate=1.0, *, playout_seconds=None, clock=monotonic):
+    def __init__(self, block_tokens, hop, decode, send, rate=1.0, *, playout_seconds=None, clock=monotonic, window_observer=None):
         self.block_tokens = block_tokens
         self.initial_tokens = block_tokens
         self.playout_seconds = playout_seconds
@@ -112,6 +112,7 @@ class WindowedPcm:
         self.blend = None
         self.source = None
         self.emitted = False
+        self.window_observer = window_observer
 
     def push(self, token):
         self.tokens.append(token)
@@ -136,7 +137,9 @@ class WindowedPcm:
             self._emit(len(self.tokens) - self.history, final=True)
 
     def _emit(self, count, final):
+        started = self.clock() if self.window_observer is not None else None
         wave, source = self.decode(self.tokens, self.source, final, self.origin)
+        decode_ms = round((self.clock() - started) * 1000, 2) if started is not None else None
         # Round on one utterance clock. Rounding each window independently
         # drifts at fractional rates and misaligns the overlap source.
         def sample_at(index):
@@ -153,6 +156,13 @@ class WindowedPcm:
             length = min(len(block), len(self.blend))
             fade = np.linspace(0.0, 1.0, length, dtype=np.float32)
             block[:length] = self.blend[:length] * (1.0 - fade) + block[:length] * fade
+        if self.window_observer is not None:
+            try:
+                self._observe_window(block, wave, start, count, final, decode_ms,
+                                     fade if self.blend is not None else None)
+            except Exception:
+                # The diagnostic sink must never break delivery of valid audio.
+                self.window_observer = None
         self.send(block)
         self.emitted = True
         if not final:
@@ -162,3 +172,26 @@ class WindowedPcm:
             del self.tokens[:discard]
             self.history += count - discard
             self.origin += discard
+
+    def _observe_window(self, block, wave, start, count, final, decode_ms, fade):
+        overlap = min(len(block), len(self.blend)) if self.blend is not None else 0
+        metrics = {}
+        if overlap >= 16:
+            # Centre of the crossfade relative to a coherent in-phase mix.
+            mid = slice(overlap // 4, 3 * overlap // 4)
+            taper = np.hanning(len(block[:overlap][mid]))
+            before = self.blend[:overlap][mid]
+            after = wave[start:start + overlap][mid]
+            left = np.fft.rfft(before * (1 - fade[mid]) * taper)
+            right = np.fft.rfft(after * fade[mid] * taper)
+            freq = np.fft.rfftfreq(len(taper), 1 / (25 * self.hop))
+            band = (freq >= 200) & (freq <= 4000)
+            power = np.sum(np.abs(left[band] + right[band]) ** 2)
+            coherent = np.sum((np.abs(left[band]) + np.abs(right[band])) ** 2)
+            metrics["lossDb"] = round(float(10 * np.log10((coherent + 1e-18) / (power + 1e-18))), 2)
+            metrics["levelDbfs"] = round(float(10 * np.log10(1e-15 + np.mean((before**2 + after**2) / 2))), 2)
+        self.window_observer(
+            startSample=round(2 * (self.origin + self.history) / self.rate) * (self.hop // 2),
+            samples=len(block), overlapSamples=overlap, tokens=count, final=final,
+            decodeMs=decode_ms, **metrics,
+        )
