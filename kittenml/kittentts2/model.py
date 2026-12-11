@@ -510,7 +510,7 @@ class KittenTTS2:
                 if index == 0 and advanced["seed"] is not None:
                     self._seed(int(advanced["seed"]))
                 if pcm_output is not None:
-                    send, checkpoint, block_tokens = pcm_output
+                    send, checkpoint, block_tokens, playout_seconds = pcm_output
                     checkpoint()
                     if index and advanced["chunk_gap_s"]:
                         gap = np.zeros(round(self.sample_rate * advanced["chunk_gap_s"]), dtype=np.float32)
@@ -518,7 +518,7 @@ class KittenTTS2:
                     decoder = WindowedPcm(block_tokens, self.sample_rate // 25,
                                           lambda ids, source, final, origin: self.codec.decode_window(
                                               reference["conditioning"], ids, source, final, origin, rate),
-                                          send, rate)
+                                          send, rate, playout_seconds=playout_seconds)
                     sink = CodecTokenSink(self.token_map, decoder, checkpoint)
                     self._generate_tokens(reference, chunk, settings, budget,
                                           use_reference_prompt, emotion_ids, advanced, sink)
@@ -605,10 +605,13 @@ class KittenTTS2:
             dict(temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p),
             self._resolve_advanced(advanced), speaking_rate=speaking_rate)
 
+    supports_playout_budget = True
+
     def generate_pcm_stream(self, text, voice=None, reference=None, reference_text=None,
                             preset=None, max_new_tokens=1000, normalize=True,
                             use_reference_prompt=None, temperature=None, top_k=None,
-                            top_p=None, min_p=None, advanced=None, block_tokens=16, speaking_rate=1.0):
+                            top_p=None, min_p=None, advanced=None, block_tokens=16, speaking_rate=1.0,
+                            playout_seconds=None):
         """Yield mono float32 PCM during a torch generation, including its final tail.
 
         Text splitting retains the checkpoint defaults or the caller's advanced
@@ -634,7 +637,7 @@ class KittenTTS2:
             speaker = self._speaker(voice, reference, reference_text)
             for _ in self._synthesize(speaker, text, preset or self.default_preset,
                                       max_new_tokens, normalize, use_reference_prompt,
-                                      overrides, options, pcm_output=(send_frames, checkpoint, block_tokens),
+                                      overrides, options, pcm_output=(send_frames, checkpoint, block_tokens, playout_seconds),
                                       speaking_rate=rate):
                 raise RuntimeError("PCM synthesis unexpectedly returned buffered audio")
 

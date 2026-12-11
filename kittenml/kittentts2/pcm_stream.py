@@ -2,6 +2,7 @@
 import queue
 import threading
 import math
+from time import monotonic
 
 import numpy as np
 
@@ -94,8 +95,13 @@ class WindowedPcm:
     right = 6
     blend_tokens = 2
 
-    def __init__(self, block_tokens, hop, decode, send, rate=1.0):
+    def __init__(self, block_tokens, hop, decode, send, rate=1.0, *, playout_seconds=None, clock=monotonic):
         self.block_tokens = block_tokens
+        self.initial_tokens = block_tokens
+        self.playout_seconds = playout_seconds
+        self.clock = clock
+        self.window_started = clock()
+        self.seconds_per_token = None
         self.hop = hop
         self.decode = decode
         self.send = send
@@ -109,8 +115,21 @@ class WindowedPcm:
 
     def push(self, token):
         self.tokens.append(token)
-        if len(self.tokens) - self.history >= self.block_tokens + self.right:
+        available = len(self.tokens) - self.history - self.right
+        if self.playout_seconds is not None and available >= self.initial_tokens and self.emitted:
+            maximum = max(self.initial_tokens, min(32, 2 * self.initial_tokens))
+            remaining = max(0, maximum - available)
+            # Include decoder time even when every required token is ready.
+            required = (remaining + self.right) * self.seconds_per_token
+            margin = 0.15 if self.block_tokens == maximum else 0.35
+            self.block_tokens = maximum if self.playout_seconds() > required + margin else max(self.initial_tokens, available)
+        if available >= self.block_tokens:
             self._emit(self.block_tokens, final=False)
+            if self.playout_seconds is not None:
+                now = self.clock()
+                cost = (now - self.window_started) / self.block_tokens
+                self.seconds_per_token = max(cost, 0.85 * (self.seconds_per_token or cost))
+                self.window_started = now
 
     def finish(self):
         if len(self.tokens) > self.history:

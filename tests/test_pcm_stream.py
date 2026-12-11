@@ -59,6 +59,26 @@ def test_token_sink_excludes_reference_and_controls():
     assert received == [1, 2]
 
 
+def test_playout_budget_can_grow_and_shrink_within_one_generation():
+    now = [0.0]
+    lead = [3.0]
+    def decode(ids, cached, final, origin):
+        wave = np.arange(origin * 8, (origin + len(ids) + (3 if final else 0)) * 8, dtype=np.float32)
+        return wave, wave.view(Source)
+    output = []
+    decoder = stream.WindowedPcm(16, 8, decode, output.append, playout_seconds=lambda: lead[0],
+                                 clock=lambda: now[0])
+    for token in range(90):
+        now[0] += 0.02
+        decoder.push(token)
+        if token == 53:
+            lead[0] = 0
+    decoder.finish()
+    lengths = [len(frame)//8 for frame in output]
+    assert lengths[:3] == [16, 32, 16]
+    np.testing.assert_allclose(np.concatenate(output), np.arange(93*8), rtol=2e-7)
+
+
 @pytest.mark.parametrize("rate", [0.75, 0.9, 1.15, 1.3, 1.5])
 def test_tempo_keeps_one_sample_clock_across_windows(rate):
     hop = 32
