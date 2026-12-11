@@ -36,12 +36,12 @@ of `voice` or `reference`; giving both, or `reference_text` without `reference`,
 | `normalize` | `bool` | `True` | Expand written forms before synthesis |
 | `use_reference_prompt` | `bool` | repo default | Include the reference clip's audio in the prompt |
 | `temperature`, `top_k`, `top_p`, `min_p` | | preset | Override individual preset values |
+| `speaking_rate` | `float` | `1.0` | Acoustic tempo multiplier (0.75 to 1.5) on the default S3Gen decoder |
 | `advanced` | `dict` | `None` | Rarely-needed knobs; see [Advanced options](#advanced-options) |
 
 # Advanced options
 
-`temperature`, `top_k`, `top_p` and `min_p` are arguments in their own right. Everything else
-tunable lives behind `advanced=`, a dict validated against `ADVANCED_OPTIONS` -- an unknown key
+`temperature`, `top_k`, `top_p` and `min_p` are arguments in their own right. Additional sampling and text splitting controls live behind `advanced=`, a dict validated against `ADVANCED_OPTIONS` -- an unknown key
 raises `ValueError` rather than being silently ignored.
 
 ```python
@@ -65,6 +65,29 @@ audio = m.generate("Hello.", voice="Bruno", advanced={"seed": 1234})   # reprodu
 # `model.generate_stream(...)`
 
 Same arguments; yields each chunk's audio as it is produced.
+
+# `model.generate_pcm_stream(..., block_tokens=16, speaking_rate=1.0)`
+
+On KittenTTS 2 with the Torch language model and default S3Gen decoder, audio can
+be played while the model is still generating tokens for the current text chunk.
+The iterator yields mono float32 frames of at most 960 samples at 24 kHz. A bounded
+queue applies backpressure. Close the iterator when playback is interrupted.
+
+```python
+from contextlib import closing
+
+with closing(model.generate_pcm_stream(text, voice="Bruno", speaking_rate=1.2)) as frames:
+    for frame in frames:
+        play(frame, model.sample_rate)
+```
+
+`block_tokens` (8 to 64) trades first-frame latency against decoder work. The
+decoder also needs six tokens of lookahead, or the end of the chunk. A player
+may need additional buffering. The SDK's existing text splitting rules apply.
+
+The default decoder also accepts `speaking_rate` in `generate`, `generate_stream`
+and `generate_to_file`. Values from 0.75 to 1.5 change acoustic duration before
+waveform generation. A value of 1.0 uses the original tempo.
 
 # `model.generate_to_file(text, output_path, **kwargs)`
 

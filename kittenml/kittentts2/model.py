@@ -18,12 +18,14 @@ import contextlib
 import importlib.util
 import json
 import pathlib
+import threading
 
 import numpy as np
 import torch
 
 from . import text as text_utils
 from .logits import build_logits_processors
+from .pcm_stream import CodecTokenSink, WindowedPcm, pcm_from_producer, validate_speaking_rate
 from .prompt import build_generation_prompt, build_reference_prefix
 from .speaker import (SPEAKER_EMBEDDING_DIM, WHISPER_MODEL, ReferenceTranscriber,
                       SpeakerEncoder, attach_speaker_head)
@@ -132,6 +134,7 @@ class KittenTTS2:
     def __init__(self, repo_dir, config, device=None, cache_dir=None, hf_token=None,
                  decoder=None, weights=None, backend=None, vllm_options=None,
                  mlx_options=None):
+        self._generation_lock = threading.Lock()
         self.repo_dir = pathlib.Path(repo_dir)
         self.config = config
         self.cache_dir = cache_dir
@@ -409,7 +412,7 @@ class KittenTTS2:
         return settings
 
     def _generate_tokens(self, reference, chunk, settings, max_new_tokens,
-                         use_reference_prompt, emotion_ids, advanced):
+                         use_reference_prompt, emotion_ids, advanced, streamer=None):
         """Run the LM for one chunk and return its audio codec ids (0-based)."""
         prompt = build_generation_prompt(
             self.token_map,
@@ -441,13 +444,16 @@ class KittenTTS2:
                     input_ids, max_new_tokens=int(max_new_tokens), do_sample=True,
                     temperature=1.0, top_p=1.0, top_k=0, repetition_penalty=1.0,
                     logits_processor=processors,
+                    streamer=streamer,
                     eos_token_id=[self.token_map.speech_end_id, self.token_map.stop_id],
                     pad_token_id=getattr(self.tokenizer, "pad_token_id", None) or 0)
         finally:
             self.model._pending_speaker_embedding = None
 
         low, high = self.token_map.audio_id_base, self.token_map.audio_id_end
-        generated = output[0].tolist()[len(prompt):]
+        if streamer is not None:
+            return None
+        generated = output[0, len(prompt):].tolist()
         return [t - low for t in generated if low <= t < high]
 
     def _seed(self, seed):
@@ -474,15 +480,16 @@ class KittenTTS2:
         return max(MIN_CHUNK_BUDGET, min(int(max_new_tokens), int(expected)))
 
     def _synthesize(self, reference, target_text, preset, max_new_tokens, normalize,
-                    use_reference_prompt, overrides, advanced):
+                    use_reference_prompt, overrides, advanced, pcm_output=None, speaking_rate=1.0):
+        rate = validate_speaking_rate(speaking_rate)
+        if rate != 1.0 and self.codec.student is not None:
+            raise ValueError("speaking_rate requires the default S3Gen decoder")
         spoken = text_utils.normalize_text(target_text, normalize=normalize)
         if not spoken.strip():
             raise ValueError("no text to speak")
         chunks = text_utils.split_for_synthesis(spoken, max_chars=advanced["chunk_chars"],
                                                 min_chars=advanced["chunk_min_chars"])
         settings = self._resolve_preset(preset, overrides)
-        if advanced["seed"] is not None:
-            self._seed(int(advanced["seed"]))
 
         use_emotion = advanced["use_emotion"]
         if use_emotion is None:
@@ -497,11 +504,31 @@ class KittenTTS2:
         if use_reference_prompt is None:
             use_reference_prompt = self.use_reference_prompt
 
-        for chunk in chunks:
+        for index, chunk in enumerate(chunks):
             budget = self._chunk_budget(chunk, max_new_tokens, single_chunk=len(chunks) == 1)
-            audio_ids = self._generate_tokens(reference, chunk, settings, budget,
-                                              use_reference_prompt, emotion_ids, advanced)
-            wav = self.codec.decode(reference["conditioning"], audio_ids)
+            with self._generation_lock:
+                if index == 0 and advanced["seed"] is not None:
+                    self._seed(int(advanced["seed"]))
+                if pcm_output is not None:
+                    send, checkpoint, block_tokens = pcm_output
+                    checkpoint()
+                    if index and advanced["chunk_gap_s"]:
+                        gap = np.zeros(round(self.sample_rate * advanced["chunk_gap_s"]), dtype=np.float32)
+                        send(gap)
+                    decoder = WindowedPcm(block_tokens, self.sample_rate // 25,
+                                          lambda ids, source, final, origin: self.codec.decode_window(
+                                              reference["conditioning"], ids, source, final, origin, rate),
+                                          send, rate)
+                    sink = CodecTokenSink(self.token_map, decoder, checkpoint)
+                    self._generate_tokens(reference, chunk, settings, budget,
+                                          use_reference_prompt, emotion_ids, advanced, sink)
+                    decoder.finish()
+                    if not decoder.emitted:
+                        raise RuntimeError("model produced no audio tokens for a text unit")
+                    continue
+                audio_ids = self._generate_tokens(reference, chunk, settings, budget,
+                                                  use_reference_prompt, emotion_ids, advanced)
+                wav = self.codec.decode(reference["conditioning"], audio_ids, speaking_rate=rate)
             if wav is not None:
                 yield wav
 
@@ -522,7 +549,7 @@ class KittenTTS2:
     def generate(self, text, voice=None, reference=None, reference_text=None,
                  preset=None, max_new_tokens=1000, normalize=True,
                  use_reference_prompt=None, temperature=None, top_k=None,
-                 top_p=None, min_p=None, advanced=None):
+                 top_p=None, min_p=None, advanced=None, speaking_rate=1.0):
         """Synthesize `text` as a built-in voice, or as a cloned one.
 
         The speaker comes from exactly one of `voice` or `reference`:
@@ -543,6 +570,7 @@ class KittenTTS2:
             use_reference_prompt: include the reference clip's own audio in the
                 prompt. Defaults to the checkpoint's own setting.
             temperature, top_k, top_p, min_p: override individual preset values.
+            speaking_rate: acoustic tempo multiplier, 0.75 to 1.5, for the default decoder.
             advanced: dict of rarely-needed knobs — repetition and run penalties,
                 chunking, emotion conditioning, and `seed` for a reproducible
                 generation. See `ADVANCED_OPTIONS` for the full set and defaults;
@@ -557,13 +585,13 @@ class KittenTTS2:
             preset or self.default_preset, max_new_tokens, normalize,
             use_reference_prompt,
             dict(temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p),
-            options))
+            options, speaking_rate=speaking_rate))
         return self._join(wavs, options["chunk_gap_s"])
 
     def generate_stream(self, text, voice=None, reference=None, reference_text=None,
                         preset=None, max_new_tokens=1000, normalize=True,
                         use_reference_prompt=None, temperature=None, top_k=None,
-                        top_p=None, min_p=None, advanced=None):
+                        top_p=None, min_p=None, advanced=None, speaking_rate=1.0):
         """`generate`, yielding each chunk's audio as it is produced.
 
         Chunks are yielded untrimmed and unjoined — `generate` post-processes the
@@ -575,7 +603,42 @@ class KittenTTS2:
             preset or self.default_preset, max_new_tokens, normalize,
             use_reference_prompt,
             dict(temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p),
-            self._resolve_advanced(advanced))
+            self._resolve_advanced(advanced), speaking_rate=speaking_rate)
+
+    def generate_pcm_stream(self, text, voice=None, reference=None, reference_text=None,
+                            preset=None, max_new_tokens=1000, normalize=True,
+                            use_reference_prompt=None, temperature=None, top_k=None,
+                            top_p=None, min_p=None, advanced=None, block_tokens=16, speaking_rate=1.0):
+        """Yield mono float32 PCM during a torch generation, including its final tail.
+
+        Text splitting retains the checkpoint defaults or the caller's advanced
+        settings. Close the iterator explicitly when playback is interrupted.
+        """
+        if self.backend != "torch" or self.codec.student is not None:
+            raise ValueError("incremental PCM requires torch and the default decoder")
+        if type(block_tokens) is not int or not 8 <= block_tokens <= 64:
+            raise ValueError("block_tokens must be an integer between 8 and 64")
+        options = self._resolve_advanced(advanced)
+        rate = validate_speaking_rate(speaking_rate)
+        if not 0 <= options["chunk_gap_s"] <= 2:
+            raise ValueError("chunk_gap_s for PCM streaming must be between 0 and 2 seconds")
+        overrides = dict(temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p)
+
+        def produce(send, checkpoint):
+            def send_frames(wave):
+                # Forty milliseconds per handoff, including the final short frame.
+                frame_samples = self.sample_rate // 25
+                for start in range(0, len(wave), frame_samples):
+                    send(wave[start:start + frame_samples])
+
+            speaker = self._speaker(voice, reference, reference_text)
+            for _ in self._synthesize(speaker, text, preset or self.default_preset,
+                                      max_new_tokens, normalize, use_reference_prompt,
+                                      overrides, options, pcm_output=(send_frames, checkpoint, block_tokens),
+                                      speaking_rate=rate):
+                raise RuntimeError("PCM synthesis unexpectedly returned buffered audio")
+
+        yield from pcm_from_producer(produce)
 
     def generate_to_file(self, text, output_path, **kwargs):
         """Synthesize and write a wav. Returns the path written."""

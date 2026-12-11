@@ -1,0 +1,122 @@
+"""Streaming invariants, independent of weights and CUDA."""
+import importlib.util
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+
+spec = importlib.util.spec_from_file_location(
+    "pcm_stream", Path(__file__).parents[1] / "kittenml/kittentts2/pcm_stream.py")
+stream = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(stream)
+
+
+class Source(np.ndarray):
+    def clone(self):
+        return self.copy()
+
+
+@pytest.mark.parametrize("length", [0, 1, 21, 22, 23, 38, 101, 4096])
+def test_each_sample_once_and_bounded_decoder_work(length):
+    hop = 8
+    windows, frames = [], []
+
+    def decode(ids, cached, final, origin):
+        assert ids[0] == origin
+        windows.append(len(ids))
+        if cached is not None:
+            assert cached.size and cached[0] == ids[0] * hop
+        wave = np.arange(ids[0] * hop, (ids[-1] + 1 + (3 if final else 0)) * hop,
+                         dtype=np.float32)
+        return wave, wave.view(Source)
+
+    decoder = stream.WindowedPcm(16, hop, decode, frames.append)
+    for token in range(length):
+        decoder.push(token)
+        if token == 21:
+            assert sum(map(len, frames)) == 16 * hop
+    decoder.finish()
+    if length:
+        np.testing.assert_allclose(np.concatenate(frames), np.arange((length + 3) * hop),
+                                   rtol=2e-7)
+        assert max(windows) <= 16 + decoder.left + decoder.right
+        assert sum(windows) <= length * 2
+    else:
+        assert not frames and not windows
+
+
+def test_token_sink_excludes_reference_and_controls():
+    received = []
+    sink = stream.CodecTokenSink(SimpleNamespace(audio_id_base=200, audio_id_end=203),
+                                 SimpleNamespace(push=received.append), lambda: None)
+    sink.put(np.array([[200, 202, 17]]))
+    for value in (199, 201, 202, 203, 17):
+        sink.put(np.array([value]))
+    sink.end()
+    assert received == [1, 2]
+
+
+@pytest.mark.parametrize("rate", [0.75, 0.9, 1.15, 1.3, 1.5])
+def test_tempo_keeps_one_sample_clock_across_windows(rate):
+    hop = 32
+    frames = []
+
+    def sample(token):
+        return round(2 * token / rate) * (hop // 2)
+
+    def decode(ids, cached, final, origin):
+        start = sample(origin)
+        if cached is not None:
+            assert cached[0] == start
+        end = sample(origin + len(ids) + (3 if final else 0))
+        wave = np.arange(start, end, dtype=np.float32)
+        return wave, wave.view(Source)
+
+    decoder = stream.WindowedPcm(17, hop, decode, frames.append, rate)
+    for token in range(250):
+        decoder.push(token)
+    decoder.finish()
+    np.testing.assert_allclose(np.concatenate(frames), np.arange(sample(253)), rtol=2e-7)
+
+
+@pytest.mark.parametrize("bad_rate", [True, float("nan"), 0, 0.74, 1.51, "fast"])
+def test_invalid_tempo_is_rejected(bad_rate):
+    with pytest.raises(ValueError, match="speaking_rate"):
+        stream.validate_speaking_rate(bad_rate)
+
+
+def test_delivers_before_producer_completion_and_closes_with_backpressure():
+    cleaned = threading.Event()
+    entered_third_send = threading.Event()
+
+    def produce(send, checkpoint):
+        try:
+            send(1)
+            send(2)
+            entered_third_send.set()
+            while True:
+                checkpoint()
+                send(3)
+        finally:
+            cleaned.set()
+
+    reader = stream.pcm_from_producer(produce)
+    assert next(reader) == 1
+    assert entered_third_send.wait(2)
+    assert not cleaned.is_set()
+    reader.close()
+    assert cleaned.is_set()
+
+
+def test_preserves_producer_exception_after_first_frame():
+    def produce(send, _checkpoint):
+        send(1)
+        raise ValueError("decoder failed")
+
+    reader = stream.pcm_from_producer(produce)
+    assert next(reader) == 1
+    with pytest.raises(ValueError, match="decoder failed"):
+        next(reader)

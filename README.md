@@ -311,7 +311,7 @@ for chunk in m.generate_stream(long_text, voice="Luna"):
 
 It takes the same arguments as `generate`, so `reference=` streams a cloned voice too.
 
-Streaming is **chunk-level, not token-level**: a chunk is generated and vocoded in full before it
+`generate_stream` uses **chunk-level streaming**: a chunk is generated and vocoded in full before it
 is yielded, so the first chunk still costs its own generation time.
 
 Two consequences worth knowing:
@@ -323,6 +323,9 @@ Two consequences worth knowing:
   silence, adding short fades and one consistent pause -- which a streaming caller cannot do
   without waiting for the next chunk. Concatenating streamed chunks directly gives slightly
   rougher joins than `generate` on the same text.
+
+For early PCM inside a text chunk, use the Torch backend and the default decoder.
+See [generate_pcm_stream and speaking_rate](docs/api.md).
 
 ## Kitten-ASR
 

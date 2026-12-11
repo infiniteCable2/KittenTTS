@@ -117,7 +117,7 @@ class S3Codec:
             "embedding": ref["embedding"],
         }
 
-    def decode(self, ref_conditioning, audio_ids):
+    def decode(self, ref_conditioning, audio_ids, speaking_rate=1.0):
         """Generated codec tokens -> a 24 kHz waveform.
 
         Out-of-range ids are dropped rather than raising: a truncated or degenerate
@@ -126,6 +126,9 @@ class S3Codec:
         valid = [t for t in audio_ids if 0 <= t < SPEECH_VOCAB_SIZE]
         if not valid:
             return None
+        if speaking_rate != 1.0:
+            wav, _ = self.decode_window(ref_conditioning, valid, None, True, 0, speaking_rate)
+            return wav
         tokens = torch.tensor(valid, dtype=torch.long, device=self.device)
         # s3gen drops its last few tokens as streaming lookahead, so pad with silence
         # to keep the final syllable of the generation.
@@ -139,6 +142,40 @@ class S3Codec:
                                               ref_dict=ref_conditioning,
                                               n_cfm_timesteps=CFM_TIMESTEPS)
         return wav.squeeze().detach().cpu().float().numpy()
+
+    def decode_window(self, ref, ids, source, final, origin, rate):
+        """Decode one bounded window. The caller owns overlap and sample position."""
+        if self.student is not None:
+            raise ValueError("incremental PCM requires the default S3Gen decoder")
+        # An odd reference mel count can offset window-local sample coordinates.
+        n = min(ref["prompt_token"].shape[1], ref["prompt_feat"].shape[1] // 2,
+                int(ref["prompt_token_len"][0]))
+        cond = dict(ref, prompt_feat=ref["prompt_feat"][:, :2 * n],
+                    prompt_token=ref["prompt_token"][:, :n],
+                    prompt_token_len=ref["prompt_token_len"].new_tensor([n]))
+        values = [*ids, S3GEN_SIL, S3GEN_SIL, S3GEN_SIL] if final else ids
+        tokens = torch.tensor(values, dtype=torch.long, device=self.device)
+        device = torch.device(self.device)
+        # Interleaved flow noise must not change the LM sampling sequence.
+        with torch.inference_mode(), _convolutions(), torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+            mel = self.s3gen.flow_inference(tokens, ref_dict=cond, finalize=True,
+                                            n_cfm_timesteps=CFM_TIMESTEPS)
+            if rate != 1.0:
+                # Change duration on the acoustic-feature timeline before the
+                # 24-kHz pitch predictor/vocoder. Keep the output sample clock.
+                first = 2 * origin
+                ticks = torch.arange(round(first / rate), round((first + mel.size(-1)) / rate),
+                                     device=mel.device, dtype=torch.float32)
+                position = (ticks * rate - first).clamp(0, mel.size(-1) - 1)
+                left = position.long()
+                right = (left + 1).clamp_max(mel.size(-1) - 1)
+                mel = torch.lerp(mel.index_select(-1, left), mel.index_select(-1, right),
+                                 (position - left).to(mel.dtype))
+            wav, next_source = self.s3gen.hift_inference(mel.to(self.s3gen.dtype), source)
+            if source is None:
+                fade = self.s3gen.trim_fade[:wav.size(-1)]
+                wav[:, :len(fade)] *= fade
+            return wav[0].detach().cpu().float().numpy(), next_source
 
     def _decode_with_student(self, cond, tokens):
         """Student flow to mel in one step, then s3gen's own vocoder to audio."""
