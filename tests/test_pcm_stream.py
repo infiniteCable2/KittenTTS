@@ -37,7 +37,7 @@ def test_each_sample_once_and_bounded_decoder_work(length):
     for token in range(length):
         decoder.push(token)
         if token == 21:
-            assert sum(map(len, frames)) == 16 * hop
+            assert sum(map(len, frames)) == 16 * hop - hop // 8
     decoder.finish()
     if length:
         np.testing.assert_allclose(np.concatenate(frames), np.arange((length + 3) * hop),
@@ -74,12 +74,12 @@ def test_playout_budget_can_grow_and_shrink_within_one_generation():
         if token == 53:
             lead[0] = 0
     decoder.finish()
-    lengths = [len(frame)//8 for frame in output]
-    assert lengths[:3] == [16, 32, 16]
+    # The first block withholds a tail, subsequent blocks return the previous tail.
+    assert [len(frame) for frame in output[:3]] == [16 * 8 - 1, 32 * 8, 16 * 8]
     np.testing.assert_allclose(np.concatenate(output), np.arange(93*8), rtol=2e-7)
 
 
-@pytest.mark.parametrize("rate", [0.75, 0.9, 1.15, 1.3, 1.5])
+@pytest.mark.parametrize("rate", [0.75, 0.9, 0.96, 1.15, 1.3, 1.5])
 def test_tempo_keeps_one_sample_clock_across_windows(rate):
     hop = 32
     frames = []
@@ -141,6 +141,49 @@ def test_preserves_producer_exception_after_first_frame():
     with pytest.raises(ValueError, match="decoder failed"):
         next(reader)
 
+
+
+@pytest.mark.parametrize("rate", [0.75, 0.96, 1.0, 1.5])
+def test_preview_is_context_only_and_the_join_precedes_the_token_boundary(rate):
+    output, events = [], []
+    hop = 960
+    width = 120
+    boundary = 0
+
+    def sample(index):
+        return round(2 * index / rate) * (hop // 2)
+
+    def decode(ids, cached, final, origin):
+        nonlocal boundary
+        start = sample(origin)
+        if cached is not None:
+            np.testing.assert_array_equal(cached, np.arange(start, boundary))
+        end = sample(origin + len(ids) + (3 if final else 0))
+        boundary = end if final else sample(origin + len(ids) - 6)
+        wave = np.full(end - start, len(output) + 1, dtype=np.float32)
+        excitation = np.arange(start, end).view(Source)
+        # Preview must never leak, even when it contains unusable values.
+        wave[boundary - start:] = np.nan
+        excitation[boundary - start:] = -1
+        return wave, excitation
+
+    decoder = stream.WindowedPcm(16, hop, decode, output.append, rate,
+                                 window_observer=lambda **row: events.append(row))
+    for token in range(38):
+        decoder.push(token)
+    assert sum(map(len, output)) == sample(32) - width
+    decoder.finish()
+    expected = np.ones(sample(41), dtype=np.float32)
+    fade = 0.5 - 0.5 * np.cos(np.linspace(0, np.pi, width))
+    for i, index in enumerate((16, 32), 1):
+        split = sample(index)
+        expected[split - width:split] = i + fade
+        expected[split:] = i + 1
+    np.testing.assert_array_equal(np.concatenate(output), expected)
+    assert [e["startSample"] for e in events] == [0, sample(16) - width, sample(32) - width]
+    assert [e["overlapSamples"] for e in events] == [0, width, width]
+    assert sum(e["samples"] for e in events) == len(expected)
+    assert decoder.tail is None and decoder.source is None
 
 
 def test_window_trace_measures_phase_cancellation_without_changing_samples():

@@ -93,7 +93,6 @@ class WindowedPcm:
     """Commit each sample once, retaining left context, right lookahead and a short blend."""
     left = 8
     right = 6
-    blend_tokens = 2
 
     def __init__(self, block_tokens, hop, decode, send, rate=1.0, *, playout_seconds=None, clock=monotonic, window_observer=None):
         self.block_tokens = block_tokens
@@ -109,7 +108,9 @@ class WindowedPcm:
         self.origin = 0
         self.tokens = []
         self.history = 0
-        self.blend = None
+        self.tail = None
+        # At 25 codec tokens/s, one eighth of a hop is 5 ms (120 samples at 24 kHz).
+        self.fade = 0.5 - 0.5 * np.cos(np.linspace(0, np.pi, hop // 8))
         self.source = None
         self.emitted = False
         self.window_observer = window_observer
@@ -148,40 +149,45 @@ class WindowedPcm:
 
         start = sample_at(self.history)
         stop = len(wave) if final else sample_at(self.history + count)
-        blend_samples = sample_at(self.history + count + self.blend_tokens) - stop if not final else 0
-        if wave.ndim != 1 or stop <= start or (not final and stop + blend_samples > len(wave)):
+        # Delay only the last 5 ms of committed audio. The next decode renders
+        # this same interval as left history. Its right lookahead is context only.
+        hold = 0 if final else len(self.fade)
+        overlap = len(self.tail) if self.tail is not None else 0
+        if wave.ndim != 1 or start < overlap or stop > len(wave) or stop - start <= hold:
             raise RuntimeError("codec returned insufficient PCM for this token window")
-        block = wave[start:stop].copy()
-        if self.blend is not None:
-            length = min(len(block), len(self.blend))
-            fade = np.linspace(0.0, 1.0, length, dtype=np.float32)
-            block[:length] = self.blend[:length] * (1.0 - fade) + block[:length] * fade
+        block = wave[start - overlap:stop - hold].copy()
+        if overlap:
+            block[:overlap] = self.tail * (1 - self.fade) + block[:overlap] * self.fade
         if self.window_observer is not None:
             try:
-                self._observe_window(block, wave, start, count, final, decode_ms,
-                                     fade if self.blend is not None else None)
+                self._observe_window(block, wave, start, count, final, decode_ms)
             except Exception:
                 # The diagnostic sink must never break delivery of valid audio.
                 self.window_observer = None
         self.send(block)
         self.emitted = True
-        if not final:
-            self.blend = wave[stop:stop + blend_samples].copy()
-            discard = max(0, self.history + count - self.left)
-            self.source = source[..., sample_at(discard):stop + blend_samples].clone()
-            del self.tokens[:discard]
-            self.history += count - discard
-            self.origin += discard
+        if final:
+            self.tail = None
+            self.source = None
+            return
+        self.tail = wave[stop - hold:stop].copy()
+        discard = max(0, self.history + count - self.left)
+        # Keep the vocoder excitation for left history only, including the tail.
+        self.source = source[..., sample_at(discard):stop].clone()
+        del self.tokens[:discard]
+        self.history += count - discard
+        self.origin += discard
 
-    def _observe_window(self, block, wave, start, count, final, decode_ms, fade):
-        overlap = min(len(block), len(self.blend)) if self.blend is not None else 0
+    def _observe_window(self, block, wave, start, count, final, decode_ms):
+        overlap = len(self.tail) if self.tail is not None else 0
         metrics = {}
         if overlap >= 16:
             # Centre of the crossfade relative to a coherent in-phase mix.
             mid = slice(overlap // 4, 3 * overlap // 4)
             taper = np.hanning(len(block[:overlap][mid]))
-            before = self.blend[:overlap][mid]
-            after = wave[start:start + overlap][mid]
+            before = self.tail[mid]
+            after = wave[start - overlap:start][mid]
+            fade = self.fade
             left = np.fft.rfft(before * (1 - fade[mid]) * taper)
             right = np.fft.rfft(after * fade[mid] * taper)
             freq = np.fft.rfftfreq(len(taper), 1 / (25 * self.hop))
@@ -191,7 +197,7 @@ class WindowedPcm:
             metrics["lossDb"] = round(float(10 * np.log10((coherent + 1e-18) / (power + 1e-18))), 2)
             metrics["levelDbfs"] = round(float(10 * np.log10(1e-15 + np.mean((before**2 + after**2) / 2))), 2)
         self.window_observer(
-            startSample=round(2 * (self.origin + self.history) / self.rate) * (self.hop // 2),
+            startSample=round(2 * (self.origin + self.history) / self.rate) * (self.hop // 2) - overlap,
             samples=len(block), overlapSamples=overlap, tokens=count, final=final,
             decodeMs=decode_ms, **metrics,
         )

@@ -82,8 +82,12 @@ with closing(model.generate_pcm_stream(text, voice="Bruno", speaking_rate=1.2)) 
 ```
 
 `block_tokens` (8 to 64) trades first-frame latency against decoder work. The
-decoder also needs six tokens of lookahead, or the end of the chunk. A player
-may need additional buffering. The SDK's existing text splitting rules apply.
+decoder uses six future tokens as context until it reaches the end of the chunk.
+Each non-final window retains the last 5 ms (120 samples) of committed audio.
+The next window joins this tail to its decoded history with a raised cosine.
+Both the audio and the vocoder cache exclude the future region. The final window
+flushes the tail. A player may need additional buffering. The SDK's existing
+text splitting rules apply.
 
 The default decoder also accepts `speaking_rate` in `generate`, `generate_stream`
 and `generate_to_file`. Values from 0.75 to 1.5 change acoustic duration before
